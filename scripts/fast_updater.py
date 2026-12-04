@@ -2,7 +2,9 @@ import os
 import time
 import traceback
 import json
+from math import isfinite
 from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 import boto3
 from botocore.config import Config
@@ -150,6 +152,101 @@ def get_yahoo_session_and_crumb():
 # Inizializziamo sessione e crumb
 yahoo_session, yahoo_crumb = get_yahoo_session_and_crumb()
 
+def is_us_equity(quote):
+    return (
+        quote.get('quoteType') in ('EQUITY', 'ETF')
+        and (quote.get('market') == 'us_market'
+             or quote.get('exchangeTimezoneName') == 'America/New_York')
+    )
+
+
+def is_overnight_time(timestamp):
+    try:
+        eastern = datetime.fromtimestamp(timestamp, ZoneInfo('America/New_York'))
+    except (OSError, OverflowError, TypeError, ValueError, ZoneInfoNotFoundError):
+        return False
+    weekday = eastern.weekday()
+    return (
+        (eastern.hour >= 20 and weekday not in (4, 5))
+        or (eastern.hour < 4 and weekday < 5)
+    )
+
+
+def extended_hours(quote):
+    sessions = {}
+    for session in ('pre', 'post', 'overnight'):
+        prefix = f'{session}Market'
+        fields = {}
+        for key in ('Price', 'Change', 'ChangePercent', 'Time'):
+            value = quote.get(f'{prefix}{key}')
+            convert = int if key == 'Time' else float
+            try:
+                number = convert(value) if value is not None else None
+                fields[key] = number if number is not None and isfinite(number) else None
+            except (TypeError, ValueError, OverflowError):
+                fields[key] = None
+        sessions[session] = fields
+
+    # Yahoo can publish the overnight trade through its post-market fields.
+    # Compare the trade time in New York, since PREPRE can still carry a post-market print.
+    post = sessions['post']
+    post_time = post['Time']
+    post_is_overnight = (
+        post['Price'] is not None and is_us_equity(quote) and is_overnight_time(post_time)
+    )
+    if post_is_overnight:
+        overnight = sessions['overnight']
+        if overnight['Price'] is None or (overnight['Time'] and post_time > overnight['Time']):
+            sessions['overnight'] = post
+
+    field_names = {'Price': 'Price', 'Change': 'Change', 'ChangePercent': 'ChangePct', 'Time': 'Time'}
+    fields = {
+        f'{session}Market{field_names[key]}': value
+        for session, session_fields in sessions.items()
+        for key, value in session_fields.items()
+    }
+    # Legacy clients still receive the original post-market fields.
+    fields['postMarketIsOvernight'] = post_is_overnight
+    return fields
+
+
+def enrich_overnight(snapshot, symbols, chunk_size):
+    fields = ('overnightMarketPrice', 'overnightMarketChange',
+              'overnightMarketChangePct', 'overnightMarketTime')
+    for i in range(0, len(symbols), chunk_size):
+        batch = symbols[i:i + chunk_size]
+        params = dict(symbols=','.join(batch), overnightPrice='true', _t=int(time.time()))
+        if yahoo_crumb:
+            params['crumb'] = yahoo_crumb
+        try:
+            # Keep the optional request out of the session used for the legacy feed.
+            response = requests.get(
+                'https://query1.finance.yahoo.com/v7/finance/quote',
+                params=params, headers=yahoo_session.headers,
+                cookies=yahoo_session.cookies.copy(), timeout=3,
+            )
+            response.raise_for_status()
+            for quote in response.json().get('quoteResponse', {}).get('result', []):
+                symbol = quote.get('symbol')
+                if symbol not in batch:
+                    continue
+                data = extended_hours(quote)
+                price = data['overnightMarketPrice']
+                timestamp = data['overnightMarketTime']
+                if price is None or price <= 0 or not timestamp:
+                    continue
+                for alias in REVERSE_MAP[symbol]:
+                    existing = snapshot[alias]
+                    if timestamp > existing['timestamp'] and (
+                        existing['overnightMarketPrice'] is None
+                        or timestamp > (existing['overnightMarketTime'] or 0)
+                    ):
+                        existing.update({key: data[key] for key in fields})
+        except (requests.RequestException, AttributeError, TypeError, ValueError):
+            print('Yahoo overnight quote unavailable; publishing the primary snapshot.')
+            break
+
+
 def fetch_and_upload():
     global yahoo_session, yahoo_crumb
     
@@ -158,6 +255,8 @@ def fetch_and_upload():
         
         # Dizionario temporaneo per raccogliere i dati disordinati
         temp_snapshot = {}
+        overnight_symbols = set()
+        overnight_session = is_overnight_time(time.time())
         
         chunk_size = 80
         for i in range(0, len(unique_yf_symbols), chunk_size):
@@ -187,10 +286,6 @@ def fetch_and_upload():
                             val = quote.get(key)
                             return float(val) if val is not None else float(fallback)
 
-                        def get_optional(key):
-                            val = quote.get(key)
-                            return float(val) if val is not None else None
-
                         # Estrazione OCHLV + Timestamp blindata
                         prev_close = get_safe("regularMarketPreviousClose", price)
                         open_price = get_safe("regularMarketOpen", prev_close)
@@ -215,17 +310,11 @@ def fetch_and_upload():
                             is_open = False
                             market_state = "CLOSED"
 
-                        # Estrazione Pre-Market
-                        pre_price = get_optional("preMarketPrice")
-                        pre_change = get_optional("preMarketChange")
-                        pre_change_pct = get_optional("preMarketChangePercent")
-
-                        # Estrazione Post-Market
-                        post_price = get_optional("postMarketPrice")
-                        post_change = get_optional("postMarketChange")
-                        post_change_pct = get_optional("postMarketChangePercent")
+                        extended = extended_hours(quote)
                         
                         if yf_sym in REVERSE_MAP:
+                            if overnight_session and not is_open and is_us_equity(quote):
+                                overnight_symbols.add(yf_sym)
                             for app_sym in REVERSE_MAP[yf_sym]:
                                 temp_snapshot[app_sym] = {
                                     "price": float(price),
@@ -239,12 +328,7 @@ def fetch_and_upload():
                                     # Nuovi campi aggiunti al JSON finale
                                     "marketState": market_state,
                                     "isOpen": is_open,
-                                    "preMarketPrice": pre_price,
-                                    "preMarketChange": pre_change,
-                                    "preMarketChangePct": pre_change_pct,
-                                    "postMarketPrice": post_price,
-                                    "postMarketChange": post_change,
-                                    "postMarketChangePct": post_change_pct
+                                    **extended,
                                 }
             elif response.status_code == 401:
                 print(f"Errore 401 sul blocco {i}. Rigenero il Crumb...")
@@ -255,6 +339,8 @@ def fetch_and_upload():
         if not temp_snapshot:
             print("Avviso: Nessun dato valido recuperato.")
             return
+
+        enrich_overnight(temp_snapshot, sorted(overnight_symbols), chunk_size)
             
         # RIORDINO DEI DATI SECONDO LA TICKER_MAP ORIGINALE
         ordered_snapshot = {}
