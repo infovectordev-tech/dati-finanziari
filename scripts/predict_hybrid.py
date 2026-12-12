@@ -5,7 +5,7 @@ import math
 import json
 import time
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 import numpy as np
 import random
@@ -2513,6 +2513,7 @@ def get_sentiment_for_all_symbols(symbol_list):
     fundamental_data = {}
     momentum_results = {}
     market_breadth_data = {}
+    fair_value_inputs = {}
     calendario_economico_globale = []
     
     # Pre-calcolo Leaders
@@ -2770,6 +2771,32 @@ def get_sentiment_for_all_symbols(symbol_list):
                             fondamentali.setdefault(_k, "N/A")
 
                     tabella_fondamentali = pd.DataFrame(fondamentali.items(), columns=["Fondamentale", "Valore"]).to_html(index=False, border=0)
+
+                    # Publish the quote and ratios together so a newer quote
+                    # can be compared with the valuation without repricing EPS.
+                    if info.get("quoteType") == "EQUITY" and not is_excluded_from_rankings(symbol):
+                        snapshot_price = info.get("regularMarketPrice")
+                        quote_time = info.get("regularMarketTime")
+                        currency = info.get("currency")
+                        if (
+                            isinstance(snapshot_price, (int, float))
+                            and math.isfinite(snapshot_price) and snapshot_price > 0
+                            and isinstance(quote_time, (int, float))
+                            and math.isfinite(quote_time) and quote_time > 0
+                            and isinstance(currency, str) and currency.strip()
+                        ):
+                            metrics = {
+                                key: value for key, value in fondamentali.items()
+                                if isinstance(value, (int, float)) and math.isfinite(value)
+                            }
+                            if metrics:
+                                fair_value_inputs[symbol] = {
+                                    "price": snapshot_price,
+                                    "quoteTime": int(quote_time),
+                                    "currency": currency,
+                                    "sector": sector,
+                                    "metrics": metrics,
+                                }
                 except: pass
 
                 tabella_utili = None
@@ -3094,6 +3121,16 @@ def get_sentiment_for_all_symbols(symbol_list):
 
     # Aggiornamento e Salvataggio Cache su R2
     r2_manager.write_file(cache_insider_path, insider_cache, is_json=True)
+    if fair_value_inputs:
+        r2_manager.write_file(
+            f"{TARGET_FOLDER}/fair_value_inputs.json",
+            {
+                "version": 1,
+                "generatedAt": datetime.now(timezone.utc).isoformat(),
+                "assets": fair_value_inputs,
+            },
+            is_json=True,
+        )
 
     print("Generazione Calendario Economico JSON in corso...")
     calendar_json_path = f"{TARGET_FOLDER}/calendario_economico.json"
