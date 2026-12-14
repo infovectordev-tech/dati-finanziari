@@ -2625,16 +2625,15 @@ def get_sentiment_for_all_symbols(symbol_list):
 
                 rsi = RSIIndicator(close).rsi().iloc[-1]
 
-                try:
-                    sma50_val = close.rolling(window=50).mean().iloc[-1]
-                    sma200_val = close.rolling(window=200).mean().iloc[-1]
-                    market_breadth_data[symbol] = {
-                        "rsi": round(rsi, 2),
-                        "sma50": 1 if current_price > sma50_val else 0,
-                        "sma200": 1 if current_price > sma200_val else 0
-                    }
-                except:
-                    market_breadth_data[symbol] = {"rsi": 50.0, "sma50": 0, "sma200": 0}
+                breadth = {"rsi": round(rsi, 2) if math.isfinite(rsi) else ""}
+                market_breadth_data[symbol] = breadth
+                for period in (50, 200):
+                    try:
+                        sma = close.rolling(window=period).mean().iloc[-1]
+                        if math.isfinite(sma) and math.isfinite(current_price):
+                            breadth[f"sma{period}"] = int(current_price > sma)
+                    except (TypeError, ValueError):
+                        continue
                 
                 macd = MACD(close)
                 macd_line = macd.macd().iloc[-1]
@@ -3230,8 +3229,8 @@ for symbol, score in sorted_symbols:
     except Exception:
         pass
 
-    mb = market_breadth_data.get(symbol, {"rsi": 50.0, "sma50": 0, "sma200": 0})
-    html_classifica.append(f"<tr data-rsi='{mb['rsi']}' data-sma50='{mb['sma50']}' data-sma200='{mb['sma200']}'><td>{symbol}</td><td>{score:.2f}%</td><td>{variazione_str}</td><td>{info_52w}</td><td>{cross_sma}</td></tr>")
+    mb = market_breadth_data.get(symbol, {})
+    html_classifica.append(f"<tr data-rsi='{mb.get('rsi', '')}' data-sma50='{mb.get('sma50', '')}' data-sma200='{mb.get('sma200', '')}'><td>{symbol}</td><td>{score:.2f}%</td><td>{variazione_str}</td><td>{info_52w}</td><td>{cross_sma}</td></tr>")
 
 html_classifica.append("</table></body></html>")
 r2_manager.write_file(file_path, "\n".join(html_classifica), is_json=False)
@@ -3602,90 +3601,122 @@ print("Daily Brief V2 (Dynamic Copy & Macro) salvato con successo su R2!")
 # ==============================================================================
 # 8. CORRELAZIONI STATISTICHE
 # ==============================================================================
+CORR_WINDOW = 252
+CORR_CONFIRM = 90
+CORR_MIN = 60
+CORR_MAX_LAG = 5
+
+
+def _corr_r(x, y):
+    a, b = x - x.mean(), y - y.mean()
+    scale = np.sqrt((a @ a) * (b @ b))
+    return float(np.clip((a @ b) / scale, -1, 1)) if scale else None
+
+
+def _corr_align(x, y, lag):
+    # Positive lag: the main asset x follows partner y by lag common sessions.
+    if lag > 0:
+        return x[lag:], y[:-lag]
+    if lag < 0:
+        return x[:lag], y[-lag:]
+    return x, y
+
+
+def _corr_lag(x, y):
+    # Reserve the most recent sessions for an independent confirmation.
+    # Split before shifting so no observation occurs in both tests.
+    if len(x) < CORR_MIN + CORR_CONFIRM + CORR_MAX_LAG:
+        return 0
+    a, b = x[:-CORR_CONFIRM], y[:-CORR_CONFIRM]
+    baseline = abs(_corr_r(a, b) or 0)
+    best, strength = 0, baseline
+    for lag in range(1, CORR_MAX_LAG + 1):
+        for shift in (lag, -lag):
+            r = _corr_r(*_corr_align(a, b, shift))
+            if r is not None and abs(r) > strength:
+                best, strength = shift, abs(r)
+    if not best:
+        return 0
+
+    recent_x, recent_y = x[-CORR_CONFIRM:], y[-CORR_CONFIRM:]
+    check = _corr_r(*_corr_align(recent_x, recent_y, best))
+    if check is None or abs(check) <= abs(_corr_r(recent_x, recent_y) or 0):
+        return 0
+    # Bonferroni over the ten tested shifts for this pair. Only the chosen
+    # shift is tested on the holdout, with the same sign required.
+    train_r, train_p = pearsonr(*_corr_align(a, b, best))
+    recent_r, recent_p = pearsonr(*_corr_align(recent_x, recent_y, best))
+    if (train_p <= 0.05 / (2 * CORR_MAX_LAG) and recent_p <= 0.05
+            and train_r * recent_r > 0):
+        return best
+    return 0
+
+
+def _corr_stress(x, y):
+    crisis = x < -0.015
+    return _corr_r(x[crisis], y[crisis]) if crisis.sum() >= 5 else None
+
+
 def calcola_correlazioni(dati_storici_all):
-    returns = {sym: np.log(df["Close"]).diff().dropna() for sym, df in dati_storici_all.items() if "Close" in df.columns}
-    # Data-quality gate: prices quantized by the feed (e.g. SHIB-USD ~0.000012 delivered with
-    # 6 decimals) or stale/ffilled series give mostly-zero returns. Those zeros made the
-    # direction-concordance term collapse to ~0% (mapped to -1), producing fake "inverse"
-    # correlations against every asset. Drop series that are too flat to be meaningful.
-    returns = {sym: r for sym, r in returns.items() if len(r) > 0 and (r == 0).mean() <= 0.20}
-    results = {}
-    assets = list(returns.keys())
-    
-    for asset1 in assets:
-        all_candidates = []
-        s1 = returns[asset1]
-        
-        for asset2 in assets:
-            if asset1 == asset2: continue
-            if is_excluded_from_rankings(asset2): continue
+    returns = {}
+    for symbol, df in dati_storici_all.items():
+        if "Close" not in df.columns:
+            continue
+        prices = df["Close"].sort_index()
+        prices = prices[~prices.index.duplicated(keep="last")]
+        r = np.log(prices.where(prices > 0)).diff().replace([np.inf, -np.inf], np.nan).dropna()
+        # Exclude stale or heavily quantized feeds in the scoring window.
+        if len(r) and (r.tail(CORR_WINDOW) == 0).mean() <= 0.20:
+            returns[symbol] = r
 
-            s2 = returns[asset2]
-            common = s1.index.intersection(s2.index)
-            if len(common) < 60: continue
-            
-            x = s1.loc[common]
-            y = s2.loc[common]
-            
-            try: p_r_std, _ = pearsonr(x, y)
-            except: p_r_std = 0.0
-            
-            y_lagged = s2.shift(1).loc[common].dropna()
-            x_aligned = x.loc[y_lagged.index]
-            try:
-                if len(x_aligned) > 30:
-                    p_r_lag, _ = pearsonr(x_aligned, y_lagged)
-                else:
-                    p_r_lag = 0.0
-            except: p_r_lag = 0.0
-            
-            if abs(p_r_lag) > abs(p_r_std):
-                p_r = p_r_lag
-                lag_usato = True
-            else:
-                p_r = p_r_std
-                lag_usato = False
-
-            try: s_r, _ = spearmanr(x, y)
-            except: s_r = 0.0
-            
-            # Concordance only on days where both moved: a zero return (holiday ffill,
-            # flat close) is "no information", not "opposite direction".
+    candidates = {sym: [] for sym in returns}
+    assets = list(returns)
+    eligible = {sym for sym in assets if not is_excluded_from_rankings(sym)}
+    # Compute each pair once. Reversing it flips the lag and changes which
+    # asset defines crisis days, but leaves the three score components intact.
+    for i, first in enumerate(assets):
+        for second in assets[i + 1:]:
+            if first not in eligible and second not in eligible:
+                continue
+            left, right = returns[first], returns[second]
+            common = left.index.intersection(right.index)[-CORR_WINDOW:]
+            if len(common) < CORR_MIN:
+                continue
+            x = left.to_numpy(dtype=float)[left.index.get_indexer(common)]
+            y = right.to_numpy(dtype=float)[right.index.get_indexer(common)]
+            lag = _corr_lag(x, y)
+            x, y = _corr_align(x, y, lag)
             moved = (x != 0) & (y != 0)
-            if moved.sum() < 30: continue
+            if moved.sum() < 30:
+                continue
+            p_r = _corr_r(x, y)
+            if p_r is None:
+                continue
+            s_r = float(spearmanr(x, y)[0])
+            if not np.isfinite(s_r):
+                continue
             conc = (np.sign(x[moved]) == np.sign(y[moved])).mean() * 100
-            conc_mapped = (conc / 50.0) - 1.0
-            score = (p_r + s_r + conc_mapped) / 3.0
-            
-            giorni_di_crisi = x[x < -0.015].index
-            if len(giorni_di_crisi) >= 5: 
-                x_crisi = x.loc[giorni_di_crisi]
-                y_crisi = y.loc[giorni_di_crisi]
-                try: pearson_crisi, _ = pearsonr(x_crisi, y_crisi)
-                except: pearson_crisi = None
-            else:
-                pearson_crisi = None 
-                
-            all_candidates.append({
-                "asset2": asset2,
-                "score": score,
-                "pearson": p_r,
-                "spearman": s_r,
-                "concordance": conc,
-                "lag_usato": lag_usato,
-                "pearson_crisi": pearson_crisi
-            })
-            
-        all_candidates.sort(key=lambda item: item["score"], reverse=True)
-        top_direct = [c for c in all_candidates if c["score"] > 0][:10]
-        top_inverse = sorted([c for c in all_candidates if c["score"] < 0], key=lambda item: item["score"])[:10]
-        
-        results[asset1] = {
-            "dirette": top_direct,
-            "inverse": top_inverse
+            score = (p_r + s_r + conc / 50.0 - 1.0) / 3.0
+            for main, partner, a, b, shift in (
+                (first, second, x, y, lag), (second, first, y, x, -lag)
+            ):
+                if partner in eligible:
+                    candidates[main].append({
+                        "asset2": partner, "score": score, "pearson": p_r,
+                        "spearman": s_r, "concordance": conc,
+                        "lag_usato": shift != 0, "lag": shift, "sample": len(a),
+                        "pearson_crisi": _corr_stress(a, b)
+                    })
+
+    results = {}
+    for symbol, rows in candidates.items():
+        rows.sort(key=lambda item: item["score"], reverse=True)
+        results[symbol] = {
+            "dirette": [row for row in rows if row["score"] > 0][:10],
+            "inverse": [row for row in reversed(rows) if row["score"] < 0][:10]
         }
-        
     return results
+
 
 def salva_correlazioni_html(correlazioni, r2_mgr, file_path=corr_pro_path):
     html_corr = [
@@ -3713,9 +3744,9 @@ def salva_correlazioni_html(correlazioni, r2_mgr, file_path=corr_pro_path):
         if data['dirette']:
             html_corr.append("<table><tr><th>Partner</th><th>Score Combinato</th><th>Pearson</th><th>Spearman</th><th>Concordanza Direz.</th><th>Stress Test (Crisi)</th><th>Lag Rilevato</th></tr>")
             for info in data['dirette']:
-                lag_str = "⚠️ Sì (1g)" if info['lag_usato'] else "No"
+                lag_str = f"⚠️ Sì ({abs(info['lag'])}g)" if info['lag_usato'] else "No"
                 crisi_str = f"{info['pearson_crisi']:.2f}" if info['pearson_crisi'] is not None else "N/A"
-                html_corr.append(f"<tr><td><b>{info['asset2']}</b></td><td class='dir'>+{info['score']:.2f}</td><td>{info['pearson']:.2f}</td><td>{info['spearman']:.2f}</td><td>{info['concordance']:.1f}%</td><td>{crisi_str}</td><td>{lag_str}</td></tr>")
+                html_corr.append(f"<tr data-lag='{info['lag']}' data-sample='{info['sample']}'><td><b>{info['asset2']}</b></td><td class='dir'>+{info['score']:.2f}</td><td>{info['pearson']:.2f}</td><td>{info['spearman']:.2f}</td><td>{info['concordance']:.1f}%</td><td>{crisi_str}</td><td>{lag_str}</td></tr>")
             html_corr.append("</table>")
         else:
             html_corr.append("<p>Nessuna correlazione diretta rilevante.</p>")
@@ -3724,7 +3755,7 @@ def salva_correlazioni_html(correlazioni, r2_mgr, file_path=corr_pro_path):
         if data['inverse']:
             html_corr.append("<table><tr><th>Partner</th><th>Score Combinato</th><th>Pearson</th><th>Spearman</th><th>Concordanza Direz.</th><th>Stress Test (Crisi)</th><th>Lag Rilevato</th></tr>")
             for info in data['inverse']:
-                lag_str = "⚠️ Sì (1g)" if info['lag_usato'] else "No"
+                lag_str = f"⚠️ Sì ({abs(info['lag'])}g)" if info['lag_usato'] else "No"
                 crisi_val = info['pearson_crisi']
                 if crisi_val is None:
                     crisi_str = "N/A"
@@ -3733,7 +3764,7 @@ def salva_correlazioni_html(correlazioni, r2_mgr, file_path=corr_pro_path):
                 else:
                     crisi_str = f"{crisi_val:.2f}"
                     
-                html_corr.append(f"<tr><td><b>{info['asset2']}</b></td><td class='inv'>{info['score']:.2f}</td><td>{info['pearson']:.2f}</td><td>{info['spearman']:.2f}</td><td>{info['concordance']:.1f}%</td><td>{crisi_str}</td><td>{lag_str}</td></tr>")
+                html_corr.append(f"<tr data-lag='{info['lag']}' data-sample='{info['sample']}'><td><b>{info['asset2']}</b></td><td class='inv'>{info['score']:.2f}</td><td>{info['pearson']:.2f}</td><td>{info['spearman']:.2f}</td><td>{info['concordance']:.1f}%</td><td>{crisi_str}</td><td>{lag_str}</td></tr>")
             html_corr.append("</table>")
         else:
             html_corr.append("<p>Nessuna correlazione inversa rilevante.</p>")
