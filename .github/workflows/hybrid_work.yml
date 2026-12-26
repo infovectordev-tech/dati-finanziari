@@ -64,7 +64,7 @@ jobs:
           pip install --no-cache-dir --upgrade yfinance==0.2.63 requests urllib3 feedparser lxml boto3 pypdf
 
           # Analisi tecnica, HTML e NLP (rimossi pacchetti ML pesanti e argostranslate)
-          pip install --no-cache-dir --upgrade ta beautifulsoup4 nltk
+          pip install --no-cache-dir --upgrade ta beautifulsoup4 nltk pillow
 
           # spaCy (mantenuto per retrocompatibilità come da tuo script)
           pip install --no-cache-dir --prefer-binary spacy==3.7.2
