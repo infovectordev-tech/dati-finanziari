@@ -247,6 +247,33 @@ def enrich_overnight(snapshot, symbols, chunk_size):
             break
 
 
+def previous_close_fields(quote, price):
+    """Keep missing closes distinct from a genuinely flat session."""
+    def number(key):
+        try:
+            value = float(quote.get(key))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if isfinite(value) else None
+
+    previous = number("regularMarketPreviousClose")
+    if previous is not None and previous > 0 and previous != price:
+        return {"prevClose": previous}
+
+    change = number("regularMarketChange")
+    if change and price - change > 0:
+        return {"prevClose": price - change}
+    percent = number("regularMarketChangePercent")
+    if percent and percent > -100:
+        return {"prevClose": price / (1 + percent / 100)}
+
+    if previous == price and change == 0:
+        return {"prevClose": price, "prevCloseConfirmed": True}
+    if previous == price:
+        return {"prevClose": previous}
+    return {}
+
+
 def fetch_and_upload():
     global yahoo_session, yahoo_crumb
     
@@ -255,6 +282,7 @@ def fetch_and_upload():
         
         # Dizionario temporaneo per raccogliere i dati disordinati
         temp_snapshot = {}
+        fair_value_currencies = {}
         overnight_symbols = set()
         overnight_session = is_overnight_time(time.time())
         
@@ -287,15 +315,15 @@ def fetch_and_upload():
                             return float(val) if val is not None else float(fallback)
 
                         # Estrazione OCHLV + Timestamp blindata
-                        prev_close = get_safe("regularMarketPreviousClose", price)
-                        open_price = get_safe("regularMarketOpen", prev_close)
+                        previous = previous_close_fields(quote, float(price))
+                        open_price = get_safe("regularMarketOpen", previous.get("prevClose", price))
                         high_price = get_safe("regularMarketDayHigh", price)
                         low_price = get_safe("regularMarketDayLow", price)
                         volume = get_safe("regularMarketVolume", 0)
                         
                         # Il timestamp è un intero
                         ts_val = quote.get("regularMarketTime")
-                        timestamp = int(ts_val) if ts_val is not None else int(time.time())
+                        timestamp = int(ts_val) if ts_val is not None else 0
                         
                         # --- NUOVI DATI: MARKET STATE E PRE/POST MARKET ---
                         market_state = quote.get("marketState", "UNKNOWN")
@@ -319,7 +347,7 @@ def fetch_and_upload():
                                 temp_snapshot[app_sym] = {
                                     "price": float(price),
                                     "open": open_price,
-                                    "prevClose": prev_close,
+                                    **previous,
                                     "high": high_price,
                                     "low": low_price,
                                     "volume": volume,
@@ -330,6 +358,9 @@ def fetch_and_upload():
                                     "isOpen": is_open,
                                     **extended,
                                 }
+                                currency = quote.get("currency")
+                                if isinstance(currency, str) and currency:
+                                    fair_value_currencies[app_sym] = currency
             elif response.status_code == 401:
                 print(f"Errore 401 sul blocco {i}. Rigenero il Crumb...")
                 yahoo_session, yahoo_crumb = get_yahoo_session_and_crumb()
@@ -365,6 +396,29 @@ def fetch_and_upload():
         )
         
         print(f"[{datetime.utcnow().strftime('%H:%M:%S')}] Cloudflare R2 aggiornato ({len(ordered_snapshot)} asset).")
+
+        # Publish independently after the legacy payload, so clients of
+        # prezzi.json keep the exact same schema and serialization.
+        try:
+            fair_value_quotes = {
+                symbol: {
+                    "price": quote["price"],
+                    "timestamp": quote["timestamp"],
+                    "currency": fair_value_currencies[symbol],
+                }
+                for symbol, quote in ordered_snapshot.items()
+                if symbol in fair_value_currencies
+            }
+            if fair_value_quotes:
+                s3_client.put_object(
+                    Bucket=BUCKET_NAME,
+                    Key='hybrid_results/fair_value_quotes.json',
+                    Body=json.dumps(fair_value_quotes),
+                    ContentType='application/json',
+                    CacheControl='max-age=45',
+                )
+        except Exception as e:
+            print(f"Snapshot prezzi Fair Value non pubblicato: {e}")
         
     except Exception as e:
         print(f"Errore critico durante l'aggiornamento: {e}")
