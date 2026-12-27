@@ -3401,6 +3401,111 @@ for idx, item in enumerate(sorted_sectors, 1):
 html_sector.append("</table></body></html>")
 r2_manager.write_file(sector_path, "\n".join(html_sector), is_json=False)
 
+
+# Flutter only. Keep the existing HTML and the data used by the rest of the run intact.
+def sector_radar_prices(frame, today):
+    """Calendar-day closes, newest first. Bridge weekends/holidays, never backfill."""
+    quotes = {}
+    for stamp, value in frame['Close'].tail(290).items():
+        age = (today - stamp.date()).days
+        if 0 <= age <= 276 and math.isfinite(value) and value > 0:
+            quotes[age] = float(value)
+    series = [None] * 271
+    last = None
+    for age in range(276, -1, -1):
+        if age in quotes:
+            last = age
+        if age <= 270 and last is not None and last - age <= 5:
+            series[age] = quotes[last]
+    return series
+
+
+def sector_radar_asset(asset, frame, indicators, today):
+    symbol = asset['symbol']
+    row = {'symbol': symbol, 'name': symbol_name_map.get(symbol, [symbol])[0],
+           'score': round(float(asset['score']), 2), 'returns': {}}
+    if frame is None or frame.empty:
+        return row, None
+    prices = sector_radar_prices(frame, today)
+    if prices[0] is None:
+        return row, None
+    for key in ('rsi', 'sma50', 'sma200'):
+        if isinstance(indicators.get(key), (int, float)) and math.isfinite(indicators[key]):
+            row[key] = indicators[key]
+    if 'Volume' in frame:
+        volume = frame['Volume'].tail(20)
+        if len(volume) == 20 and volume.iloc[-1] > 0 and volume.mean() > 0:
+            row['rvol'] = round(float(asset['rvol']), 3)
+    return row, prices
+
+
+def sector_radar_window(members, days):
+    # Each chart uses a fixed basket throughout the period. No synthetic gains
+    # from a new listing joining halfway through the series.
+    basket = []
+    for row, prices in members:
+        if prices and None not in prices[:days + 1]:
+            row['returns'][str(days)] = round(100 * (prices[0] / prices[days] - 1), 4)
+            basket.append(prices)
+    if len(basket) < max(3, math.ceil(len(members) / 2)):
+        return None
+
+    def average_return(start, end):
+        return round(100 * sum(p[end] / p[start] - 1 for p in basket) / len(basket), 4)
+
+    chart = [average_return(days, i) for i in range(days, -1, -1)]
+    # Four snapshots, each with its own preceding, non-overlapping comparison.
+    trail = []
+    for offset in (days, round(days * 2 / 3), round(days / 3), 0):
+        middle = offset + days
+        start = middle + days
+        if any(p[start] is None or p[middle] is None for p in basket):
+            trail.append(None)
+        else:
+            trail.append([average_return(start, middle), average_return(middle, offset)])
+    return {'chart': chart, 'trail': trail}
+
+
+def publish_sector_radar(groups, histories, indicators):
+    now = datetime.now(timezone.utc)
+    sectors = []
+    for group in groups:
+        members = []
+        for asset in sector_assets[group['sector']]:
+            symbol = asset['symbol']
+            try:
+                members.append(sector_radar_asset(asset, histories.get(symbol),
+                                                   indicators.get(symbol, {}), now.date()))
+            except Exception as error:
+                print(f'[sector radar] {symbol}: {type(error).__name__}')
+        windows = {}
+        for days in (7, 30, 90):
+            window = sector_radar_window(members, days)
+            if window:
+                windows[str(days)] = window
+        if not windows:
+            continue
+        volumes = [row['rvol'] for row, _ in members if 'rvol' in row]
+        sectors.append({
+            'name': re.sub(r'^\d+\.\s*', '', group['sector']),
+            'score': round(float(group['avg']), 2),
+            'rvol': round(sum(volumes) / len(volumes), 3) if volumes else None,
+            'assets': [row for row, _ in members], 'windows': windows,
+        })
+    if len(sectors) < max(2, math.ceil(len(groups) / 2)):
+        print('[sector radar] Insufficient coverage, keeping the previous snapshot')
+        return
+    payload = json.dumps({'version': 2, 'updated': now.isoformat(), 'sectors': sectors},
+                         allow_nan=False, separators=(',', ':'))
+    if r2_manager.write_file(f'{TARGET_FOLDER}/sector_radar_v2.json', payload, is_json=True):
+        print(f'[sector radar] Published {len(sectors)} groups')
+
+
+try:
+    publish_sector_radar(sector_final_scores, dati_storici_all, market_breadth_data)
+except Exception as error:
+    print(f'[sector radar] Optional export skipped: {type(error).__name__}')
+
 # --- NEWS HTML & ARCHIVE JSON ---
 html_news = ["<html><head><title>Notizie e Sentiment</title></head><body>",
              "<h1>Notizie Finanziarie con Sentiment</h1>",
