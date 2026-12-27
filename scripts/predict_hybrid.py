@@ -5833,17 +5833,19 @@ def brief_editor(stories, edition, changes):
     content = [{'type': 'text', 'text': json.dumps(
         {'edition_utc': edition, 'etf_changes_pct': changes, 'news': choices}, ensure_ascii=False)}]
     photos = {}
-    inspected = previews = 0
+    inspected = attempts = 0
+    attempted_urls = set()
     for i, story in enumerate(stories):
-        if previews == 4:
+        if len(photos) == 4 or attempts == 8:
             break
         url = story.get('image')
         if not url and story['source'] == 'Yahoo Finance' and inspected < 3:
             inspected += 1
             url = brief_article_image(story['url'])
-        if not url or url in photos.values():
+        if not url or url in attempted_urls:
             continue
-        previews += 1
+        attempted_urls.add(url)
+        attempts += 1
         thumbnail = brief_thumbnail(url)
         if thumbnail:
             photos[i] = url
@@ -5901,7 +5903,8 @@ def brief_editor(stories, edition, changes):
             for field in ('source', 'url', 'published'):
                 selected[field + suffix] = stories[index][field]
         print(f"[brief] Recap: {len(photos)} previews, {len(ids)} references, "
-              f"{sum(k.startswith('summary-') for k in selected)} locales")
+              f"{sum(k.startswith('summary-') for k in selected)} locales, "
+              f"photo={photo if 'image' in selected else 'none'}, downloads={attempts}")
         return selected
     except Exception as error:
         print(f'[brief] Original headline used: {type(error).__name__}')
